@@ -1,0 +1,613 @@
+# read.mir0n.pro -- full text
+
+> Writing about authorization, architecture and the Esquire framework.
+
+The full text of every published article on https://read.mir0n.pro, one after another. The short index is
+https://read.mir0n.pro/llms.txt. Author: Yuri Miroshnikov. Esquire is running at https://esquire.mir0n.pro.
+
+---
+
+Source: https://read.mir0n.pro/missing-filter/
+
+# A missing filter looks exactly like a correct query
+
+Out of curiosity, I walked through open-source projects where access rights are governed by the org hierarchy to see which solutions their authors had chosen. Six of them, plus my own, Esquire.
+
+The difference is not the model — that is more or less the same everywhere. The difference is whether a developer has to think about visibility at all.
+
+Ideally, you add a method, or an SQL query, and the visibility rule applies automatically. In practice, it often does not, and nothing warns you. Not the compiler, not the review, not the tests — not until someone sees rows they should never have seen.
+
+In backoffice systems, the answer is positional. A user's place in the org chart defines their scope — what they may see: accounts, orders, loans. In the code — that is a `WHERE` clause.
+
+```java
+// written when the feature was designed, reviewed carefully
+List<Loan> findForOffice(String officePrefix, String status) {
+    // ... WHERE o.hierarchy LIKE :officePrefix AND l.status = :status
+}
+
+// added eight months later, for a dashboard, by someone in a hurry
+List<Loan> findByStatus(String status) {
+    // ... WHERE l.status = :status
+}
+```
+
+Both are ordinary methods. One is bounded by the user's position; the other is not. And nothing indicates this.
+
+No general-purpose tool catches it. A missing authorization filter has no shape. It is not a null check skipped, not an exception swallowed — both of which tools can detect. An absent clause leaves no trace to find.
+
+## One question, seven answers
+
+Two criteria for a project to count: 1)&nbsp;visibility is decided by the org chart, and 2)&nbsp;open source.
+
+The question I asked each: if a developer building a feature adds a query tomorrow and does not think about visibility, could a leak occur?
+
+> There are two roles. 1)&nbsp;Someone adapts the project to a business domain: introduces the data model, writes the queries, and puts the filters in the right places. No project verifies that the filters are correct. 2)&nbsp;After adaptation, developers build features on top of what is already there.
+
+
+| Project | Model | Stack | How visibility is&nbsp;enforced | Can&nbsp;a&nbsp;new query&nbsp;leak |
+|---|---|---|---|---|
+| OrgSec | tree | Java, Spring&nbsp;Boot | a `PrivilegeChecker` that the developer injects and calls | **Yes** |
+| Sz-Admin | flat | Java, Spring&nbsp;Boot | `try (var ignored = new DataScopeSession(X.class))` opened per query | **Yes** |
+| Apache Fineract | tree | Java, Spring&nbsp;Boot | `validateAccessRights`, called in four places, plus roughly fifty hand-written `hierarchy like ?` fragments | **Yes** |
+| iam-zero-trust-reference | flat | Python, FastAPI | the token's `tenant_id`, checked with `validate_tenant_access` at the start of each endpoint | **Yes** |
+| multi-tenant-access-management-platform | flat | Java, Spring&nbsp;Boot | a Hibernate `@Filter`, switched on once per request | No |
+| AAuth | tree | PHP, Laravel | Eloquent global scopes, applied to every query on the model | No |
+| Esquire | tree | Java, Spring&nbsp;Boot | reads take the user's position and match the stored path by prefix | No |
+
+
+A tree is a hierarchy, usually with no limit on levels. A flat model is a list of organizations, departments, or tenants — a tree with a single level and no inheritance. Every project implements its model slightly differently, but with the same purpose: to define the visibility scope.
+
+The projects use different models, languages, and stacks. The architecture question is the same. In four of them, visibility can leak. Two of those warn the developer that there is a rule to remember.
+
+- **OrgSec**: *"For list endpoints, do not load a broad result set and filter it in Java. Ask OrgSec for an RSQL filter and push it into the repository query."* And: *"For updates, check the currently persisted security context before applying the patch."*
+- **Sz-Admin** (translated from Chinese): *"Service queries need to explicitly open the data-permission context."* And: *"Configuring only the global switch does not make all queries carry data permissions automatically."* Its list of common pitfalls that bypass data permissions opens with *"the query did not open DataScopeSession."*
+
+**Apache Fineract** does not: the `void validateAccessRights(String resourceOfficeHierarchy)` signature is the only documentation. **iam-zero-trust-reference** does something different — it says *"All resource endpoints are scoped to a tenant"*, which describes the URL, not the check. The requirement to call `validate_tenant_access` appears only as a comment inside a code example.
+
+
+## Where the rule applies itself, and what that costs
+
+Three projects apply the rule automatically. Each does so in a different layer.
+
+**In the controller** (multi-tenant-access-management-platform: Hibernate `@Filter`, enabled once per request). One enforcement point covers methods written in the future. The forgettable step moves from every query to a single place tied to the request — and that is the cost. When the filter is not enabled, the query reads everything.
+
+**In the ORM model** (AAuth: Eloquent global scopes). Laravel adds the constraint to "all queries for a given model", so queries not yet written are covered too. The cost is that every caller gets the same filter. A read that is entitled to be broad has no way to say so, except to switch the protection off — and `withoutGlobalScopes` is one call. As the filter belongs to the model class, an out-of-model query like `DB::table('loans')` never uses it.
+
+**In the repository** (Esquire). The user's position arrives as a claim in their token, and every read is bounded by it: `WHERE ep_path LIKE :rootPath || '%'`. The cost is that the path value must be correct — maintained on create and reparent.
+
+> *In the database*, nobody does it, though it is a good place for it. Postgres row-level security applies a policy to the table itself, so every statement is covered and the rule never has to pass through your application. The cost is a session variable. Someone has to set it for each transaction. Forget `SET LOCAL`, and a pooled connection acts with whatever the previous transaction left behind. Many database vendors have something similar. And, well, every one of them ties you to the vendor — while most of the listed projects are database-agnostic.
+
+There is no free option.
+
+
+## A second axis: where the position comes from
+
+The position has to come from somewhere. There are two ways.
+
+- **Derived:** read from stored user state on each request (`user.office_id`, a lookup). Apache Fineract, Sz-Admin, and AAuth.
+- **Carried:** arrives with the request, as a token claim. multi-tenant-access-management-platform, iam-zero-trust-reference, and Esquire.
+
+OrgSec supports both: it can come from an in-memory store or Redis for derived, and from a claim for carried.
+
+For a signed-in user, the position is always available: it arrives in the token or is read from stored user state. The difference appears with system users such as batch jobs, schedulers, and message consumers. They read and write the same rows and need a position.
+
+In a derived system, a batch job has user state only if someone created it. Without it, the visibility check either fails or grants visibility to everything, making the batch job an exception to the rule.
+
+A carried system has no separate route: the batch job gets a token the same way any other user does. The cost is synchronization: the position claim in the token must match the org tree.
+
+
+## What my own system got wrong
+
+The breadcrumb lookup in my framework's tree cache took an entity id and returned that entity's path within the org tree. The method had no position argument, so a user could read entities outside their scope.
+
+That was a bug in the framework itself. It sat there for months.
+
+- **The compiler never mentioned it.** It was an ordinary method.
+- **No test failed.** Every test asked for a path it was entitled to see.
+- **It turned up outside the review I was running.** That review covered business flows, but the gap was in the cache.
+
+That is what sparked the curiosity behind this article.
+
+After the fix, that method goes through a scoped lookup and no longer answers for ids outside the user's scope.
+
+The interface is public: [`IBizTreeCacheRepository.java`](https://github.com/mir0n-pro/esquire.services/blob/v1.2.15/bizTree/src/main/java/pro/mir0n/esquire/bizTree/cache/IBizTreeCacheRepository.java). `findPath(id)` takes no position and serves the cache's own upkeep; `findPathScoped(id, rootPath)` is the lookup a caller uses.
+
+
+## What to check in your own codebase
+
+Five checks. It takes about an hour to figure out whether your visibility can leak.
+
+1. **Find the scoping clause.** Grep for `hierarchy like`, `org_id =`, `tenant_id =`. Count the places it is written by hand. That would be the number of places the next developer can miss the rule.
+2. **Find the escape hatch.** Every automatic mechanism has ways to switch the filter off: `withoutGlobalScopes`, an admin repository, a "system" user. Read every use of these.
+3. **Follow a batch job.** No signed-in user behind it. What position does it run with, and where is that defined?
+4. **Write the query a new developer would write.** One method, no position, on your real schema. Does anything go red — compiler, test, linter, review?
+5. **Ask how the position could be wrong**, not missing. A stale path, a stale token. That one needs a periodic check against the org tree, not a code review.
+
+If any check finds a gap, you rely on attention, and attention is not a control.
+
+
+What I found: other people's code taught me more than my own did. **The model is not what makes the difference; whether the visibility rule applies itself automatically is.**
+
+---
+
+**Appendix: The projects**
+
+*The projects named here were read against their own documentation and code.*
+
+|  |
+|---|
+| **[OrgSec](https://github.com/Nomendi6/orgsec)** (Nomendi6) — tree: companies and organizations, stored as `COMPANY_PATH` / `ORG_PATH` on the row. *"Spring Boot library for organizational role-based access control."* Java, Spring&nbsp;Boot. It keeps no database of its own: its backends are in-memory, Redis, or a JWT. Identity read from a JWT; it ships a Keycloak mapper. |
+| **[Sz-Admin](https://github.com/feiyuchuixue/sz-boot-parent)** (feiyuchuixue) — flat: departments; a row carries `dept_scope`, the list of departments allowed to see it. The backend of an admin scaffold: roles, menus, data scope, code generation. Java, Spring&nbsp;Boot, MySQL or PostgreSQL through dialect modules and Liquibase, Sa-Token for sign-in. |
+| **[Apache Fineract](https://github.com/apache/fineract)** — tree: offices, in a hierarchy. The Apache Software Foundation's core banking platform. Java, Spring&nbsp;Boot, PostgreSQL; MariaDB and MySQL still run but are deprecated. Sign-in by HTTP Basic, or OAuth2 in a separate mode. |
+| **[iam-zero-trust-reference](https://github.com/laugiov/iam-zero-trust-reference)** (laugiov) — flat: tenants; the tenant id travels in the token. A reference for zero-trust identity with role-based authorization: Python, FastAPI, Postgres through SQLAlchemy, OIDC through Keycloak. Mostly documentation: guides, decision records, a threat model. |
+| **[multi-tenant-access-management-platform](https://github.com/aatircodes/multi-tenant-access-management-platform)** (aatircodes) — flat: organizations; one organization id per row. In its author's words, a solo portfolio build: Java, Spring&nbsp;Boot, React frontend, MySQL, Redis, self-issued JWT. |
+| **AAuth** (AuroraWebSoftware; [Packagist](https://packagist.org/packages/aurorawebsoftware/aauth), [source archive](https://archive.softwareheritage.org/browse/origin/directory/?origin_url=https://github.com/AuroraWebSoftware/AAuth)) — tree: organization nodes, stored as materialized paths. A Laravel package combining three access-control models: organization tree, attributes, and roles. PHP, Laravel, database-agnostic, with Laravel's own authentication. Its GitHub organization is gone; the source is archived. |
+| **[Esquire](https://github.com/mir0n-pro/esquire.services#readme)** — tree: entity nodes, with a path on every row. An application framework for backoffice systems, where the org chart decides visibility: roles say what you may do, position says over whom. Java, Spring&nbsp;Boot, Angular frontend, Postgres or Oracle, identity in Keycloak. One org tree structure per deployment: a company that needs isolation from another runs its own. Running at [esquire.mir0n.pro](https://esquire.mir0n.pro): sign in with `mainadmin` / `q` and you see the whole tree; sign in lower down, as `departmentadmin` / `q` for example, and the same screens return less. Same build, same screens, same queries. It is a demonstration tree, and its data is reseeded from time to time. |
+
+---
+
+Source: https://read.mir0n.pro/decomposition/
+
+# Decomposition is not microservices
+
+Microservices was named in 2014: *"an approach to developing a single application as a suite of small services, each running in its own process"* [1]. The idea: decompose a monolith so it can be maintained, scaled, and kept running in parts.
+
+This definition ties two decisions together. And since then, most architectural debates have concentrated on the "weld" -- rather than on either decision.
+
+**The first decision is decomposition.** Where the seams in your system are. What talks to what,
+through which contract, and what each part is allowed to know about the others. It is a design
+question; it is answered during the initial system development; and it is expensive to change
+afterward.
+
+**The second decision is packaging.** Which parts share a program, and how many programs run, on how many
+machines, across how many network hops, through how many deployment pipelines? Those are operational questions;
+they are answered at deployment; and they should be cheap to change.
+
+The pattern forces a single decision: one service, one process. Production has its own reasons to decide --
+the budget, the nodes, the latency it can accept. Nothing says where one decision ends and the other begins.
+
+> Moving away from the strict pattern is not a fringe position. Google surveyed its own infrastructure teams and found
+> that the approach *"often backfires, introducing challenges that counteract the benefits the architecture
+> tries to achieve"*; its answer is to write applications as logical monoliths and *"offload the decisions of
+> how to distribute and run applications to an automated runtime"* [2]. Uber,
+> at around 2,200 microservices, reorganized around *"collections of related microservices... We call these
+> domains"* [3].
+
+Decompose by design, then aggregate for efficiency. A claim like this one requires proof.
+
+---
+
+## The shape to start from
+
+The pattern splits a system *"around business capability"* rather than by technical layer [1]. Each service
+owns an area of the business, talks to the others over the network, and is deployed as its own program.
+
+The pattern treats business services, and only those. Isolating them leaves other kinds behind: gateways that convert protocols, apply the security stack, and route
+requests; adapters that speak external protocols -- a broker, a database, or a vendor API. The host that serves a user
+interface -- a web application, a web server, a Node process -- counts the same way, as a service. There are services and services -- the pattern has no name for the second kind. Both need the same
+treatment: design, code, build, deploy, monitor, and maintain.
+
+Esquire, the framework this experiment runs on, was split into **eight programs: three business services and five on staff**. The first three are an entity service, a credentials-and-roles service, and an accounting
+service. The staff: an asynchronous IAM adapter (keeping the user directory in sync), an audit writer, a
+gateway, a tree cache, and the host that serves the administrative interface. The seams between services were
+designed first: typed events on a messaging bus, interfaces rather than reach-in calls, no shared tables.
+
+![Figure 1. The eight-program shape: the services, the buses between them, and the two database instances behind them](https://read.mir0n.pro/img/component-model-eight.png)
+
+> The drawing shows two database instances. That is a deployment choice, not a design one. The pattern says each service should *"manage its own database"* [1]. That is usually read as one database server per service. Strictly, it says: own the data. One service owns its tables, and nobody else touches them. Where those tables live -- one database, a schema each, separate servers -- is settled at deployment, by your DBA.
+>
+> Separate a service's data physically, and you give up the foreign key, the join, one transaction across two tables. *"Distributed transactions are notoriously difficult to implement"* [1]. The work does not disappear -- it should move into your code, where you reinvent what the database already has.
+
+With redundancy the number of processes doubles: sixteen pods on Kubernetes -- the shape the experiment
+ran. For a demo that is four nodes for the services, and at least one more for infrastructure
+(the database, broker, identity, and session store): **five nodes in total**.
+
+## What was merged, and what was not
+
+Of the eight, two groups merge, and three programs stay as they are. That makes five.
+
+- **The gateway and the tree cache become one.** One task: answer a tree read as fast as possible. These two
+  are together: the gateway routes the request, and the cache answers it. Merging them removes the wire and
+  the hop between them. The trade-off is that the gateway stops being a thin front door. A real one is
+  never quite stateless anyway -- it caches tokens and sessions -- but with the tree inside, it warms up
+  before it can serve.
+- **The entity service, the credentials service, and the IAM adapter become one.** One task again: two business
+  services working with entities, both wired to the same IAM adapter behind them. Merged, the adapter no
+  longer needs its own process, and an in-process queue replaces the two wires.
+- **The accounting service stays its own program.** It carries the business domain. Any other domain could
+  stand in its place: the same slot, a different business. It has its own development cycle, release pipeline, and workload.
+- **The audit writer stays its own program.** Its task is the durable record, it is off the request path, and it
+  needs its own redundancy. Every service writes to it, so merging it means merging it into all of them: the end of the
+  decomposition idea. It stays alone.
+
+- **The interface host stays its own program.** Its task is serving the browser, and it runs on a different
+  runtime: Node, where everything else is Java. Nothing crosses that line.
+
+**Aggregation is not "merge everything that compiles".** Merge the services that share a job, and leave
+alone the ones where merging would cost more than it saves. Nothing prevents two unrelated services from
+sharing a program; it simply gains nothing, because no wire disappears between them.
+
+## The shape it lands on
+
+**Five programs: the three business services merged into two, and three left on staff.** The entity service
+and the credentials service in one, with the IAM adapter inside. The accounting service alone. On staff: the
+gateway with the tree cache, the audit writer, and the interface host. With redundancy, that is ten pods on
+three nodes, plus the one for infrastructure. **Four nodes**, against five for the unfolded classic shape.
+
+| | classic | compact |
+|---|---|---|
+| the entity and credentials services, and the IAM adapter | three programs | **one program** |
+| the gateway and the tree cache | two programs | **one program** |
+| the accounting service | its own program | its own program |
+| the audit writer | its own program | its own program |
+| the interface host | its own program | its own program |
+| messaging buses defined | 3 | **2** |
+
+![Figure 2. The five-program shape, the same services inside fewer processes, and two buses remaining](https://read.mir0n.pro/img/component-model-five.png)
+
+No service was rewritten to get from one column to the other. The compact shape has two wrappers, one per
+merged group. Each starts the parts it carries and owns the process. That is possible because a service's
+code ships with two entry points, or starting hooks: 1) for a standalone process, 2) for a wrapper. The
+wrapped services talk through a defined seam.
+
+> Each wrapper was written for one concrete grouping: merge these three, merge those two. The pattern behind them is the
+> same in both: start the service's parts, the seam carries on inside the process, a message handler
+> stays asynchronous. For an aggregation to be recognized as a deployment choice, the wrapper
+> has to be generic: it takes its grouping from configuration, so that a new aggregation costs no
+> coding effort. That is the finding this experiment leaves on the framework's backlog.
+
+Each service keeps its own codebase and its own tables. The change is that they are deployed together instead of alone.
+
+**Merging does not change the seam; it changes the transport under it.** What goes away is a network hop
+and a second copy of the application runtime stack: the JVM, the drivers, the connection pools, the
+framework layers.
+
+---
+
+## What the numbers say
+
+**The lab.** Every measurement below comes from a cluster built for it: the stack torn down, the volumes
+dropped, the database re-seeded, the identity realm re-imported, observability off, then five hundred users
+and five hundred accounts created across five nested offices, then one operation driven on its own. Each
+shape gets its own measurement, one after another. Everything here is the same except the shape: classic or
+compact.
+
+**The load.** Eight callers, not a rate. Each runs on its own thread and works in step: send a
+request, wait for the answer, then send the next. Eight is enough to keep the stack busy and few enough that it
+is not yet at its limit. Requests per second is not a setting. It is the capacity of the stack: the maximum
+bandwidth a fixed pool of user connections can produce.
+
+**The plateau.** One number is not from a single run. The first load is a warm-up and is ignored. Loads are repeated
+while the stack is still speeding up, and stop once the increase is too small to matter. The table records the average of all those
+loads.
+
+| operation | shape | total | req/s | gain |
+|---|---|---|---|---|
+| read an account | classic | 3 ms | 2,529 | |
+| | compact | 3 ms | 2,544 | +1% |
+| deposit and withdrawal | classic | 5 ms | 1,472 | |
+| | compact | 5 ms | 1,503 | +2% |
+| read a user | classic | 5 ms | 1,437 | |
+| | compact | 5 ms | 1,452 | +1% |
+| update a user | classic | 8 ms | 1,033 | |
+| | compact | 8 ms | 1,038 | 0% |
+| **root tree** | classic | 25 ms | 315 | |
+| | compact | 16 ms | 486 | **+54%** |
+| **user tree** | classic | 5 ms | 1,473 | |
+| | compact | 3 ms | 2,678 | **+82%** |
+
+Three cases stand out:
+
+**Not folded.** Accounting is the same program in both shapes. Nothing was merged there, and the difference
+in results is noise.
+
+**Folded, no hop removed.** In compact, the entity service is a module, not a program. The gateway still
+calls it over the network. The results do not differ again -- only noise.
+
+**Folded, hop removed.** On the tree reads, the network call disappears completely. The gain was expected, but not
+this large. And this needs a closer look: under load, the system can measure the duration of every request
+step.
+
+![Figure 3. Where each band is measured: in each pair, the outer timer wraps the inner one](https://read.mir0n.pro/img/timing-bands.svg)
+
+Duration in milliseconds. The total is the sum of all five bands. Every band except "cache itself" is a
+round trip.
+
+| operation | shape | client- gateway | gateway own | gateway- service | service own | cache itself | total |
+|---|---|---|---|---|---|---|---|
+| root tree | classic | 4.9 | 0.6 | **4.8** | 14.5 | 0.0 | 24.8 |
+| | compact | 6.1 | 3.5 | **0.2** | 6.2 | 0.0 | **16.0** |
+| user tree | classic | 1.3 | 0.5 | **2.2** | 1.3 | 0.0 | 5.3 |
+| | compact | 1.5 | 0.6 | **0.2** | 0.6 | 0.0 | **2.9** |
+
+The innermost band, "cache itself", is under fifty microseconds -- too small to be visible at this
+resolution and not a concern here.
+
+What disappears is not just the wire, as was expected. The seam is not removed but moved into a single
+process, and everything the framework does around a REST call at both ends -- serialize, send, parse,
+route, respond -- goes away.
+
+What the fold cannot touch is the size of the answer. The root tree returns about a thousand nodes,
+whereas a customer's returns two. Building that answer takes time -- the small read is much faster.
+
+In the experiment, aggregation cut the response time for a tree read -- one call that returns an entire
+branch from the cache -- by about half. It also allowed a smaller machine budget.
+
+---
+
+## What makes it possible
+
+Merging depends on conditions that fall into two groups: 1) requirements for the runtime environment,
+2) requirements the modules being merged must meet.
+
+The environment side comes with any modern stack. The rest is how the modules are built.
+
+**What the environment must provide**
+
+- A process context is built from configuration; a program can run any declared module.
+- A program reads its composition at startup, so regrouping does not require a rebuild.
+- The platform decides how many programs run, and how callers find them.
+
+**What the modules must satisfy**
+
+- Ideally, the merging modules share a runtime stack. Bridging different runtimes is possible -- embedded
+  engines, native calls -- but the bridge usually costs more than the savings from merging.
+- Process-level resources belong to the program and are shared among modules. Modules use only what they
+  need.
+- Modules share the same patterns: how they start, how they are configured, how they connect.
+- Modules address each other by channel name. The message carrier, such as a broker or a queue within the
+  process, is configured rather than hardcoded.
+- Modules are separate and self-sufficient. Each owns its data, and nothing reaches inside another.
+
+> That last requirement echoes an argument that has run before. Relational databases spent the 1970s
+> learning to separate data properly -- normalization -- and a decade later began putting some of it back
+> on purpose -- denormalization.
+>
+> Normal forms arrived in sequence, and Codd set them going: the relational model and first normal form in
+> 1970 [4], second and third in 1971, Boyce-Codd in 1974. Stricter forms followed later, from other
+> hands. Denormalization followed too, and had a name by 1980, when Schkolnick and Sorenson published it as
+> a design technique. Inmon states the main rule plainly: *"data should be firstly normalized as the
+> design is being conceptualized and then denormalized in response to the performance
+> requirements"* [5].
+
+## Where aggregation stops
+
+A fold always takes something away in exchange. If anything below matters, stop:
+
+- **A module must scale alone.** Then it needs its own program: every replica of a merged program runs all
+  of its modules.
+- **A module must keep its own release pipeline.** Releasing it means redeploying every program that
+  includes it, and sometimes that is not allowed.
+- **A failure must not spread.** When a single module fails, the entire process restarts: all modules go
+  down.
+- **A program must stay stateless.** Merge a cache into it, and it warms up before it can serve. Every
+  replica carries its own state.
+
+Those stops are real, and for some systems they are decisive. But they are **deployment trade-offs**, and
+you should make them per environment rather than have them fixed in the architecture. The same code can run folded in one environment and unfolded in
+another. Nothing is migrated, and no codebase branch exists for "the small version".
+
+**Microservices is not a dogma.** The claim here is narrower: if your services are part of one system,
+then how many processes they run in is decided at deployment.
+
+## What comes after decoupling
+
+The procedure runs in order:
+
+1. **Draw the system as a schematic.** Each program is a block. Initially, each service is a program. Draw
+   one box for each replica you plan to run. Each channel between blocks is a wire. The messaging bus is a
+   wire that connects several blocks.
+2. **Discard what cannot be merged.** Two services on different runtimes cannot share a process. Any strict
+   deployment requirement also stops merging: scaling, release pipeline, failure isolation, statelessness.
+3. **Group by task.** Each service performs a specific job in the system: representing a part of the
+   business domain, responding to user requests, working with entities, maintaining a durable record.
+   Services that share a job form one group; others do not, no matter how convenient the fold might be.
+4. **Within a group, merge blocks to remove wires.** Two blocks connected by a wire carrying only their own
+   traffic: merge them, and the wire is gone.
+5. **Measure the traffic on the wire.** The benefit of merging is to remove connection overhead. Merge only
+   the blocks connected by a high-traffic wire.
+6. **Follow the wires to the third block.** When two blocks connect to the same third block, merge all three,
+   and two wires are gone.
+
+The result is a compromise -- and it should be: the fewest blocks, with every remaining wire earning its
+place.
+
+**Decompose by design, then aggregate for efficiency.**
+
+---
+
+**References**
+
+[1] James Lewis and Martin Fowler, [*Microservices*](https://martinfowler.com/articles/microservices.html), 25 March 2014 -- the article that named the style and defined it by how it is deployed.
+
+[2] Sanjay Ghemawat, Robert Grandl, Srdjan Petrovic, Michael Whittaker, Parveen Patel, Ivan Posva and Amin Vahdat (Google), [*Towards Modern Development of Cloud Applications*](https://dl.acm.org/doi/10.1145/3593856.3595909), HotOS '23, June 2023 -- microservices conflate logical boundaries with physical ones.
+
+[3] Adam Gluck, [*Introducing Domain-Oriented Microservice Architecture*](https://www.uber.com/en-US/blog/microservice-architecture/), Uber, 23 July 2020 -- grouping services into domains at around 2,200 microservices.
+
+[4] E. F. Codd, [*A Relational Model of Data for Large Shared Data Banks*](https://dl.acm.org/doi/10.1145/362384.362685), Communications of the ACM 13(6), 1970 -- the relational model, and first normal form with it.
+
+[5] W. H. Inmon, *Information Engineering for the Practitioner: Putting Theory into Practice*, Yourdon Press, 1988 (ISBN 978-0134645797) -- normalize as the design is conceived, denormalize in response to performance.
+
+
+---
+
+*The system is Esquire, a framework for backoffice systems -- Java and Spring Boot, an Angular
+frontend, Postgres or Oracle, identity synchronized to Keycloak. The measurements above come from its own
+load harness, and the matrix documents with every cell in them are in the repository:
+[github.com/mir0n-pro](https://github.com/mir0n-pro/esquire.services#readme). A deployment is running at
+[esquire.mir0n.pro](https://esquire.mir0n.pro) -- sign in with `mainadmin` / `q`. It is a demonstration tree. The data is reseeded from time to time.*
+
+---
+
+Source: https://read.mir0n.pro/ddd-environment/
+
+# An environment for Domain-Driven Design
+
+Domain-Driven Design makes one claim. A model built with the business and written into the code — not into a separate document — remains useful as the business keeps changing. A good model lasts.
+
+The method tells you what to build. It does not tell you where to build it: identity, permissions, an audit trail, storage, messaging, screens — the environment you need before you can model anything.
+
+DDD cannot run on air. Esquire is the ground: an application framework for backoffice systems — not a DDD framework, but an environment for one.
+
+---
+
+## A bit of theory: what DDD asks of you
+
+DDD's premise: in software with complex business rules, **the hard part is not the technology. It is understanding the business.** You build a model of the business with the people who know it. You name everything in one shared language. You write that model into the code. The names in the code are the names the business uses. When the business renames something, you rename it in the code that day.
+
+The method has two halves. The **strategic** half concerns boundaries and language: where one model ends, where another begins, and how the two communicate. The **tactical** half is the pattern catalog: entities, value objects, aggregates, repositories, factories, domain services, and domain events. The tactical half is the best known. A project can follow every pattern in it and still have no model at all. Most DDD failures happen this way.
+
+It also imposes limits.
+
+> **DDD method limits**
+>
+> 1. No single company-wide data model. A bounded context is *"a description of a boundary (typically a subsystem, or the work of a particular team) within which a particular model is defined and applicable"* [2], so each context keeps its own "Customer", and the duplication is deliberate.
+> 2. The aggregate is a consistency boundary: *"Within an aggregate boundary, apply consistency rules synchronously. Across boundaries, handle updates asynchronously"* [2]. The working rules are *Reference Other Aggregates By Identity* and *Use Eventual Consistency Outside the Boundary* [5].
+> 3. *Design Small Aggregates* [5], or they become a lock everybody waits on.
+> 4. The model must not know about storage. No ORM detail, no SQL inside the business rules.
+> 5. Behavior lives with the data. Push it all into services and you get the anemic domain model [3].
+> 6. Language discipline is permanent: one language *"used by all team members within a bounded context"* [2].
+> 7. Not every part deserves it: *"not all parts of the design are going to be equally refined. Priorities must be set"* [2]. Sophisticated models *"seldom turn out useful except when developed through an iterative process of refactoring, including close involvement of the domain experts"* [2].
+> 8. It needs a business expert available continuously. Without one, you get the team's jargon.
+
+Those limits have a price. The most expensive is this: everything outside the core domain still has to be built, and most of it earns nothing. The following answers that — the generic subdomains, how an entity is declared, the visibility constraint, where the core domain goes, and what else the environment covers.
+
+---
+
+## The generic subdomains are already built
+
+A **generic subdomain** is a part every business needs and no business competes on.
+
+> The advice about everything that is not the core is blunt: *"Identify cohesive subdomains that are not the motivation for your project... give their continuing development lower priority than the core domain, and avoid assigning your core developers to the tasks... Also consider off-the-shelf solutions or published models for these generic subdomains"* [2].
+
+Count the subdomains in a business system: identity and sign-in, permissions, the audit trail, storage, messaging between services, metrics, logs, traces. Every one has to be built and running before the first business rule can.
+
+Esquire supplies those parts already built and connected: a) a Keycloak-backed identity flow that keeps the user directory in sync, b) permissions resolved from the organization tree, c) an audit trail for every write, d) a messaging bus with pluggable transports, e) an observability stack that can be enabled or disabled. So, the motto — *business logic and nothing else is left to write* — in DDD language: **once the generic subdomains are off-the-shelf, what is left is the distilled core, where the deep model and the supple design still have to be found.**
+
+## How an entity is declared
+
+DDD wants one language, used by everyone, written down in one place. In Esquire, an entity **declares itself** once, across five things at the same time:
+
+| An entity declares | Which means | DDD analogue |
+|---|---|---|
+| its **data** | the fields it holds, per kind (the entity's type) | Entities [1] [2] |
+| its **permissions** | who may see it, who may change it, who may change it only on their own record | — |
+| its **behavior** | which commands it accepts, and which handler runs for each event | Domain Events [2] |
+| its **validation** | what a value must satisfy — required, range, allowed values | Specification [1] |
+| its **look and feel** | the tab it appears on, its order, its label, its hint, and how the value is rendered | — |
+
+Permissions and the look and feel are outside DDD's concern — on purpose, so the model can stay clear of details. In practice, every piece of data must be restricted and displayed. Esquire declares both for each field in the entity dictionary, so the server and the frontend cannot disagree.
+
+One entity dictionary, one statement: the server obeys, the REST contract exposes, the frontend builds the screen.
+
+As a result, two gains for DDD:
+
+**1) The ubiquitous language gets a machine-readable home.** In most projects, the shared language lives on a wiki page that goes stale in a month. Here it is the dictionary: the business label, the hint, the allowed values with their business names, the rule a value must satisfy. It cannot go stale: an update changes the system.
+
+A model change is one edit. Add a field, drop one, relabel it, widen its values, tighten its rule — the server, the API, and the screen follow. The server and the frontend speak the same "ubiquitous" language.
+
+**2) The rich-versus-anemic coin lands on its edge.** Fowler [3] describes the two models: a rich one puts the rules on the objects; an anemic one, in services. The dictionary is neither: it is metadata, the rules stated once, and the server and the frontend both read them from it.
+
+## The visibility constraint
+
+Permissions — access rights — are outside DDD's concern. Visibility is part of them: every list must be limited to what a user may see. DDD has a term for a rule that must always hold — an "invariant" (for example, an account balance that never drops below zero). The visibility rule is one of those.
+
+> In DDD, invariants belong to the aggregate: *"Define properties and invariants for the aggregate as a whole and give enforcement responsibility to the root or some designated framework mechanism"* [2].
+
+In Esquire, that rule lives on the entity tree. Your DDD model keeps the entity structure; that anchors visibility. Offices, users, accounts — each is a node, and each carries its path. A user sees their own subtree, nothing above it and nothing beside it. Roles decide what a user may do. Position decides over whom.
+
+In most systems, the rule lives in every developer's memory, one query at a time. In Esquire, the rule is one parameter. The caller brings a position; a scoped lookup returns only matching entities. The framework's own reads cannot skip it — without it, the code does not compile. Writes start with the same lookup: find the entity, then act on it by id. What the caller cannot find, the caller cannot change. The scoped lookup is the *designated framework mechanism*.
+
+I compared how open-source projects enforce visibility based on the org chart [6]. Tree or flat, the model made no difference. What mattered was whether the visibility rule applies itself. No project checks that the rule is in place while the first models and queries are written — in DDD words, while the invariants are defined. That is modeling work, and it is done once.
+
+The model's structure, its *aggregates*, its types — all stay yours. **One constraint: every entity has a position in the tree, stored as its path.**
+
+## Where the core domain goes
+
+Your domain brings its own entity kinds, and they sit on the same tree as everything else. The dictionary declares their fields, their sub-entities, and the screens for the operations they support. Your service carries out those operations through the REST contract and the bus.
+
+Esquire ships a domain implementation prototype: pacMan, a Primitive ACcount MANager. It is a full vertical slice — tables, service, REST, and screens in the same administrative tool — with three operations: deposit, withdrawal, transfer, and nothing else. It shows how a domain attaches. It is not your domain.
+
+Your domain implementation can take any shape. It can be a suite of microservices or one solid monolith. The framework neither writes it nor limits it.
+
+> pacMan is deliberately simple and written procedurally: a transaction service reads the account via a scoped lookup, checks the rules, and writes — nothing else. The transfer mimics a saga with no recovery phase. The debit and credit legs are single operations, each atomic on its own account, with nothing synchronizing them. The debit goes first and carries every check. The credit follows and needs none: adding money breaks no rule — in the hope that nothing crashes on the wire.
+
+The dictionary defines an entity; your domain code decides what happens to it. They meet on the tree. Most of what you bring to Esquire is definition, not code: the entity structure, the dictionary with its rules and behavior, the bus topology, the metrics you watch. The code is your domain logic, ordinary code in your own repository.
+
+Esquire is not a low-code tool, not a library suite, and not a generator. **It is the environment where your business logic stands.**
+
+---
+
+## What else the environment covers
+
+Many of Esquire's features map to DDD's *building blocks* [2]:
+
+**Entity.** A tree node, described in the dictionary — metadata, not a rich type, so no compiler checks it. A rich type gets you compile-time checking. A dictionary entry gets you one description that the server, the API, and the frontend all obey, and it changes without a code update.
+
+**Domain event.** In most projects, "publish a domain event" is a month of work: an outbox, a broker, ordering, retries, tracing. Here the bus is already in place, with ordering rules, a sequence number that determines which update event wins, and a trace that follows the message from one service to the next. All a business operation does is save the entity; the event goes out after the commit, and the bus does the rest.
+
+**Aggregate.** An entity with its sub-parts — person, addresses, custom parameters, children — is loaded and saved as one, and a change number decides whose change wins. In DDD, you decide where an aggregate ends and defend that line in every review. On the tree, the boundary is structural: an entity has a parent, a path, and children, and its sub-parts move with it. Your own aggregates are still yours to define.
+
+**Aggregate root.** The tree node. Kind plus id is the only handle the outside gets.
+
+**Repository.** One self-contained SQL per method, no dynamic SQL, ORM types never in the service layer.
+
+**Shared kernel.** The common and messaging modules. Esquire is shared code. Like any framework or library, it is not part of your core domain, and it sits inside every service.
+
+> Evans's advice for what is shared: *"Keep this kernel small"* [2]. In practice, shared code grows: a new Spring Boot version can break every service that uses it. Esquire is no different: adding one method to its messaging module forced every service image to be rebuilt.
+
+**CQRS read model [4].** The split between reads and writes is the baseline position. It is not a cache added only for speed. It is the tree, shaped for the way it is traversed, loaded from canonical tables, fed by entity events, and rebuilt from the source in case of drift.
+
+**DDD draws the blueprint; Esquire has parts built.**
+
+---
+
+## The neighbors
+
+Tools labeled "DDD framework" exist. What they supply falls into three groups:
+
+- **The machinery the tactical patterns need** — aggregate loading and versioning, command and event dispatch, an event store, sagas, projections. Hard to build, and worth reusing.
+- **The vocabulary made executable** — types and annotations named after the patterns, so the model's structure is visible to tooling, not only to a reviewer.
+- **Enforcement of what a team otherwise holds by discipline** — an aggregate that can only hold another's identity [5], and a build that fails when a module reaches across its boundary.
+
+Each one makes life easier for a team practicing DDD; each implements a building block or two.
+
+All three sit **inside** the domain implementation. Esquire sits **around** it: identity, permissions, audit, messaging, storage, and the screen.
+
+**A framework can support DDD. It cannot do DDD.**
+
+---
+
+## What a DDD practitioner gets
+
+You keep your model and your patterns: your aggregates, your language, your context boundaries.
+
+Identity, permissions, audit, messaging, and storage come built and connected.
+
+A model change is one edit: the server, the API, and the screen follow.
+
+Visibility is a position, carried into every read.
+
+The DDD building blocks are working: events, aggregates, repositories, the read model.
+
+**DDD tells you what to build. Esquire is where you build it.**
+
+---
+
+**References**
+
+[1] Eric Evans, [*Domain-Driven Design: Tackling Complexity in the Heart of Software*](https://www.informit.com/store/domain-driven-design-tackling-complexity-in-the-heart-9780321125217), Addison-Wesley, 2003 — the Specification pattern and the building blocks.
+
+[2] Eric Evans, [*Domain-Driven Design Reference*](https://www.domainlanguage.com/ddd/reference/), 2015 — definitions and summaries of the DDD patterns.
+
+[3] Martin Fowler, [*AnemicDomainModel*](https://martinfowler.com/bliki/AnemicDomainModel.html), 2003 — why a model with no behavior fails.
+
+[4] Martin Fowler, [*CQRS*](https://martinfowler.com/bliki/CQRS.html), 2011 — Command Query Responsibility Segregation: reads split from writes.
+
+[5] Vaughn Vernon, [*Effective Aggregate Design*](https://www.dddcommunity.org/library/vernon_2011/), 2011 — four rules for sizing and linking aggregates.
+
+[6] [*A missing filter looks exactly like a correct query*](https://read.mir0n.pro/missing-filter/) — seven projects that scope visibility by the org chart.
+
+---
+
+*The system is Esquire, a framework for backoffice systems — Java and Spring Boot, an Angular frontend, Postgres or Oracle, identity synchronized to Keycloak. The codebase is public at [github.com/mir0n-pro](https://github.com/mir0n-pro/esquire.services#readme). A deployment is running at [esquire.mir0n.pro](https://esquire.mir0n.pro) — sign in with `mainadmin` / `q`. It is a demonstration tree. The data is reseeded from time to time.*
